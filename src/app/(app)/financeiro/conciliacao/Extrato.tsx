@@ -24,6 +24,9 @@ export type LinhaExtrato = {
   titulos: string[]; // títulos baixados com este lançamento
 };
 export type TituloAberto = { id: string; tipo: "pagar" | "receber"; nome: string; vencimento: string; saldo: number; documento: string | null };
+// Título em aberto desta conta (data da previsão; valor negativo a pagar, positivo a receber).
+export type Previsto = { id: string; tipo: "pagar" | "receber"; data: string; valor: number; nome: string; descricao: string; categoria: string };
+type LinhaTitulo = { titulo: Previsto; saldo: number; previsto: number };
 type Opcao = { valor: string; rotulo: string; grupo?: string };
 
 const ORIGEM: Record<LinhaExtrato["origem"], string> = { manual: "Lançamento", baixa: "Baixa de título", transferencia: "Transferência", extrato: "Do banco" };
@@ -47,8 +50,7 @@ export function Extrato({
   saldoAnterior: number;
   de: string;
   ate: string;
-  // Títulos em aberto desta conta (data da previsão; valor negativo a pagar, positivo a receber).
-  previstos: { data: string; valor: number }[];
+  previstos: Previsto[];
   pessoas: PessoaResumo[];
   categorias: Opcao[];
   abertos: TituloAberto[];
@@ -58,6 +60,7 @@ export function Extrato({
   const [lancamento, setLancamento] = useState<Record<string, string> | null>(null);
   const [transferencia, setTransferencia] = useState<Record<string, string> | null>(null);
   const [baixarCom, setBaixarCom] = useState<LinhaExtrato | null>(null);
+  const [baixarTitulo, setBaixarTitulo] = useState<Previsto | null>(null);
   const [filtro, setFiltro] = useState<"todos" | "pendentes" | "banco">("todos");
   const [ocupado, iniciar] = useTransition();
   const arquivo = useRef<HTMLInputElement | null>(null);
@@ -86,8 +89,27 @@ export function Extrato({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [linhas, saldoAnterior, de, ate, previstos]);
   const visiveis = comSaldo.filter((l) => filtro === "todos" || (filtro === "pendentes" ? !l.conciliado : l.origem === "extrato" && !l.categoria_id && !l.titulos.length));
-  // Cada dia: os lançamentos visíveis dele e, no fim, a linha do saldo.
-  const itens = dias.flatMap((d) => [...visiveis.filter((l) => l.data === d.dia), d]);
+  // Títulos em aberto da conta no extrato (como no Omie): o atrasado aparece para quem concilia ver que ainda não
+  // foi baixado. Não mexem no saldo, só no saldo previsto. Os atrasados de antes do período vêm no início.
+  const previstoAntes = (dia: string) => previstos.reduce((t, p) => (p.data < dia ? t + p.valor : t), 0);
+  const mostrarTitulos = filtro !== "banco";
+  const ordenados = [...previstos].sort((a, b) => a.data.localeCompare(b.data) || a.nome.localeCompare(b.nome));
+  const linhasTitulo = (lista: Previsto[], saldo: number, base: number): LinhaTitulo[] => {
+    let acumulado = base;
+    return lista.map((titulo) => {
+      acumulado += titulo.valor;
+      return { titulo, saldo, previsto: saldo + acumulado };
+    });
+  };
+  // Cada dia: os lançamentos visíveis dele, os títulos em aberto previstos para ele e, no fim, a linha do saldo.
+  const itens = dias.flatMap((d, i) => [
+    ...(i === 0 && mostrarTitulos ? linhasTitulo(ordenados.filter((t) => t.data < de), saldoAnterior, 0) : []),
+    ...visiveis.filter((l) => l.data === d.dia),
+    ...(mostrarTitulos ? linhasTitulo(ordenados.filter((t) => t.data === d.dia), d.saldo, previstoAntes(d.dia)) : []),
+    d,
+  ]);
+  const hoje = hojeIso();
+  const atrasados = previstos.filter((t) => t.data < hoje);
   const entradas = linhas.filter((l) => l.valor > 0).reduce((t, l) => t + l.valor, 0);
   const saidas = linhas.filter((l) => l.valor < 0).reduce((t, l) => t + l.valor, 0);
   const pendentes = linhas.filter((l) => !l.conciliado).length;
@@ -126,6 +148,12 @@ export function Extrato({
             <strong>{pendentes}</strong> não conciliado(s)
             <br />
             <strong>{semClassificar}</strong> do banco sem classificar
+            {atrasados.length > 0 && (
+              <>
+                <br />
+                <strong className="text-red-700">{atrasados.length}</strong> título(s) atrasado(s) sem baixa
+              </>
+            )}
           </p>
         </div>
       </div>
@@ -197,6 +225,38 @@ export function Extrato({
                     <td />
                   </tr>
                 );
+              // Título em aberto: atrasado (vermelho) ou previsto; com o botão para baixar nesta conta.
+              if ("titulo" in item) {
+                const t = item.titulo;
+                const atrasado = t.data < hoje;
+                return (
+                  <tr key={`titulo-${t.id}`} className="border-t border-slate-100 text-slate-500">
+                    <td />
+                    <td className="px-2">
+                      {atrasado ? (
+                        <span className="whitespace-nowrap rounded-full bg-red-100 px-2 py-0.5 text-xs font-medium text-red-800">! Atrasado</span>
+                      ) : (
+                        <span className="whitespace-nowrap rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600">Previsto</span>
+                      )}
+                    </td>
+                    <td className="px-2 tabular-nums">{dataBr(t.data)}</td>
+                    <td className="max-w-96 px-2">
+                      <span className="block truncate">{t.nome || t.descricao || "—"}</span>
+                      {t.nome && t.descricao ? <span className="block truncate text-xs text-slate-400">{t.descricao}</span> : null}
+                    </td>
+                    <td className="max-w-56 truncate px-2">{t.categoria}</td>
+                    <td className="px-2 text-xs">{t.tipo === "pagar" ? "Conta a pagar" : "Conta a receber"}</td>
+                    <td className={`px-2 text-right tabular-nums ${t.valor < 0 ? "text-red-600" : "text-sky-600"}`}>{reais(t.valor)}</td>
+                    <td className="px-2 text-right tabular-nums">{reais(item.saldo)}</td>
+                    <td className="px-2 text-right tabular-nums">{reais(item.previsto)}</td>
+                    <td className="whitespace-nowrap px-2 text-right text-xs">
+                      <button type="button" onClick={() => setBaixarTitulo(t)} className="text-marca hover:underline">
+                        {t.tipo === "pagar" ? "Pagar" : "Receber"}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              }
               const l = item;
               return (
                 <tr key={l.id} className={`border-t border-slate-100 ${sel.has(l.id) ? "bg-sky-50" : ""}`}>
@@ -219,7 +279,7 @@ export function Extrato({
                   <td className="px-2 text-xs text-slate-500">{ORIGEM[l.origem]}</td>
                   <td className={`px-2 text-right font-medium tabular-nums ${l.valor < 0 ? "text-red-700" : "text-sky-700"}`}>{reais(l.valor)}</td>
                   <td className="px-2 text-right tabular-nums text-slate-500">{reais(l.saldo)}</td>
-                  <td className="px-2 text-right tabular-nums text-slate-500">{reais(l.saldo + previstoAte(l.data))}</td>
+                  <td className="px-2 text-right tabular-nums text-slate-500">{reais(l.saldo + previstoAntes(l.data))}</td>
                   <td className="whitespace-nowrap px-2 text-right text-xs">
                     {l.origem === "extrato" && !l.titulos.length && (
                       <button type="button" onClick={() => setBaixarCom(l)} className="mr-2 text-marca hover:underline">
@@ -295,7 +355,50 @@ export function Extrato({
       )}
 
       {baixarCom && <BaixarComLinha linha={baixarCom} contaId={contaId} abertos={abertos} fechar={() => setBaixarCom(null)} />}
+      {baixarTitulo && <BaixarTituloAberto titulo={baixarTitulo} contaId={contaId} fechar={() => setBaixarTitulo(null)} />}
     </div>
+  );
+}
+
+// Pagar/receber um título em aberto direto da conciliação: a baixa sai desta conta e o lançamento entra no extrato
+// (para conciliar com o banco). Data até hoje; valor menor que o saldo deixa o resto em aberto.
+function BaixarTituloAberto({ titulo, contaId, fechar }: { titulo: Previsto; contaId: string; fechar: () => void }) {
+  const hoje = hojeIso();
+  const [data, setData] = useState(titulo.data < hoje ? titulo.data : hoje);
+  const [valor, setValor] = useState(Math.abs(titulo.valor).toLocaleString("pt-BR", { minimumFractionDigits: 2 }));
+  const [forma, setForma] = useState("PIX");
+  const [m, setM] = useState<{ erro?: string; ok?: string } | null>(null);
+  const [ocupado, iniciar] = useTransition();
+  const futura = data > hoje;
+  const baixar = () =>
+    iniciar(async () => {
+      const r = await baixarTitulos([{ tituloId: titulo.id, valor }], { data, contaId, forma, observacoes: "Baixa pela conciliação" });
+      setM(r);
+      if (r.ok) setTimeout(fechar, 500);
+    });
+  return (
+    <Janela titulo={`${titulo.tipo === "pagar" ? "Pagar" : "Receber"}: ${titulo.nome || titulo.descricao}`} fechar={fechar}>
+      <div className="space-y-3">
+        <p className="text-sm text-slate-600">
+          Previsto para {dataBr(titulo.data)} · saldo {reais(Math.abs(titulo.valor))}
+          {titulo.descricao ? ` · ${titulo.descricao}` : ""}
+        </p>
+        <div className="grid gap-3 md:grid-cols-3">
+          <div>
+            <Texto rotulo="Data" tipo="date" valor={data} mudar={setData} />
+            {futura && <p className="mt-1 text-xs text-red-700">A data não pode ser depois de hoje.</p>}
+          </div>
+          <CampoMoeda rotulo="Valor" valor={valor} mudar={setValor} />
+          <Escolha rotulo="Forma" valor={forma} mudar={setForma} opcoes={FORMAS.map((f) => ({ valor: f, rotulo: f }))} />
+        </div>
+        <Mensagem m={m} />
+        <div className="flex justify-end">
+          <button type="button" onClick={baixar} disabled={ocupado || futura} className={BOTAO_PRIMARIO}>
+            {ocupado ? "Registrando…" : "Confirmar baixa"}
+          </button>
+        </div>
+      </div>
+    </Janela>
   );
 }
 
