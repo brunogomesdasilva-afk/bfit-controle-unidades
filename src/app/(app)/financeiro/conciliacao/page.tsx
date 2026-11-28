@@ -4,7 +4,7 @@ import { contextoAcademias } from "@/lib/contexto";
 import { nomePessoa, type Movimento } from "@/lib/financeiro";
 import { hoje } from "@/lib/planilha";
 import { listasFinanceiro } from "../listas";
-import { Extrato, type LinhaExtrato, type TituloAberto } from "./Extrato";
+import { Extrato, type LinhaExtrato, type Previsto, type TituloAberto } from "./Extrato";
 
 // Financeiro > Conciliação: o extrato de uma conta no período (como o do banco), com o saldo e a conciliação.
 export default async function ConciliacaoPage({ searchParams }: PageProps<"/financeiro/conciliacao">) {
@@ -56,15 +56,13 @@ export default async function ConciliacaoPage({ searchParams }: PageProps<"/fina
     // Saldo previsto: contas a pagar e a receber em aberto desta conta, pela previsão de pagamento.
     supabase
       .from("fin_titulos_situacao")
-      .select("tipo, saldo, previsao, vencimento")
+      .select("id, tipo, saldo, previsao, vencimento, pessoa_id, categoria_id, documento, descricao")
       .eq("conta_id", conta.id)
       .in("situacao", ["aberto", "vencido", "parcial"])
       .gt("saldo", 0)
       .limit(5000),
   ]);
-  const previstos = (previstosData ?? [])
-    .map((t) => ({ data: (t.previsao ?? t.vencimento) as string, valor: (t.tipo === "pagar" ? -1 : 1) * Number(t.saldo) }))
-    .filter((t) => t.data <= ate);
+  const previstosBrutos = (previstosData ?? []).filter((t) => ((t.previsao ?? t.vencimento) as string) <= ate);
   const saldoAnterior = Number(conta.saldo_inicial) + (de > conta.data_saldo_inicial ? antes.reduce((t, m) => t + Number(m.valor), 0) : 0);
   const movimentos = movs as Movimento[];
   const ids = movimentos.map((m) => m.id);
@@ -93,6 +91,16 @@ export default async function ConciliacaoPage({ searchParams }: PageProps<"/fina
       const t = b.titulo as unknown as { documento: string | null; descricao: string | null; parcela: number; parcelas: number } | null;
       return t ? [t.documento && `NF ${t.documento}`, t.descricao, t.parcelas > 1 && `${t.parcela}/${t.parcelas}`].filter(Boolean).join(" ") || "Título" : "Título";
     }),
+  }));
+  // Títulos em aberto desta conta: entram no saldo previsto e aparecem no extrato (atrasado ou previsto).
+  const previstos: Previsto[] = previstosBrutos.map((t) => ({
+    id: t.id as string,
+    tipo: t.tipo as "pagar" | "receber",
+    data: (t.previsao ?? t.vencimento) as string,
+    valor: (t.tipo === "pagar" ? -1 : 1) * Number(t.saldo),
+    nome: (t.pessoa_id && pessoa.get(t.pessoa_id as string)) || "",
+    descricao: [t.descricao, t.documento && `NF ${t.documento}`].filter(Boolean).join(" · "),
+    categoria: t.categoria_id ? (categoria.get(t.categoria_id as string) ?? "") : "",
   }));
   const abertos: TituloAberto[] = (abertosData ?? []).map((t) => ({
     id: t.id,
